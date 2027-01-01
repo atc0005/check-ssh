@@ -23,6 +23,14 @@ import (
 	"github.com/rs/zerolog"
 )
 
+func timeoutContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(parent, timeout)
+	}
+
+	return parent, func() {}
+}
+
 func main() {
 	plugin := nagios.NewPlugin()
 
@@ -78,11 +86,14 @@ func main() {
 	logger := cfg.Log.With().Logger()
 
 	// Set context deadline equal to user-specified timeout value for
-	// runtime/execution.
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout())
+	// runtime/execution. A timeout of zero disables the deadline.
+	ctx, cancel := timeoutContext(context.Background(), cfg.Timeout())
 	defer cancel()
 
-	deadline, _ := ctx.Deadline()
+	var sshTimeout time.Duration
+	if deadline, ok := ctx.Deadline(); ok {
+		sshTimeout = time.Until(deadline)
+	}
 	sshPasswordAuthConfig := sshutils.SSHPasswordAuthConfig{
 		Server:        cfg.Server,
 		Port:          cfg.TCPPort,
@@ -90,7 +101,7 @@ func main() {
 		Password:      cfg.Password,
 		NetworkType:   cfg.NetworkType,
 		ClientVersion: config.SSHClientVersion(),
-		Timeout:       time.Until(deadline),
+		Timeout:       sshTimeout,
 	}
 
 	client, session, loginErr := sshutils.LoginWithPasswordAuth(

@@ -40,6 +40,11 @@ func openConnection(ctx context.Context, addrs []string, port int, netType strin
 	)
 
 	for _, addr := range addrs {
+		if err := ctx.Err(); err != nil {
+			connectErr = err
+			break
+		}
+
 		logger.Debug().
 			Str("ip_address", addr).
 			Msg("Connecting to server")
