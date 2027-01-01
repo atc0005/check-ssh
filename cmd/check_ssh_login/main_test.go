@@ -8,12 +8,49 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/atc0005/go-nagios"
 )
+
+func TestTimeoutContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("zero disables deadline", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := timeoutContext(context.Background(), 0)
+		defer cancel()
+
+		if _, ok := ctx.Deadline(); ok {
+			t.Fatal("expected no deadline for zero timeout")
+		}
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("expected active context for zero timeout, got: %v", err)
+		}
+	})
+
+	t.Run("positive sets deadline", func(t *testing.T) {
+		t.Parallel()
+
+		timeout := 2 * time.Second
+		before := time.Now()
+		ctx, cancel := timeoutContext(context.Background(), timeout)
+		defer cancel()
+
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("expected deadline for positive timeout")
+		}
+		if deadline.Before(before.Add(timeout / 2)) {
+			t.Fatalf("deadline %v is unexpectedly early (timeout %v)", deadline, timeout)
+		}
+	})
+}
 
 // TestEmptyClientPerfDataAndConstructedPluginProducesDefaultTimeMetric
 // asserts that omitted performance data from client code produces a default

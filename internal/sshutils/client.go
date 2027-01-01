@@ -9,18 +9,29 @@ package sshutils
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog"
 	"golang.org/x/crypto/ssh"
 )
 
+func isTimeoutErr(ctx context.Context, err error) bool {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // newClient opens a connection to the specified SSH server using the
-// specified authentication details, network type. A connected client is
-// returned or an error if one occurs.
-func newClient(ctx context.Context, sshPasswordAuthConfig SSHPasswordAuthConfig, sshConfig *ssh.ClientConfig, logger zerolog.Logger) (*ssh.Client, error) {
+// specified authentication details, network type. A connected client and its
+// underlying network connection are returned or an error if one occurs.
+func newClient(ctx context.Context, sshPasswordAuthConfig SSHPasswordAuthConfig, sshConfig *ssh.ClientConfig, logger zerolog.Logger) (*ssh.Client, net.Conn, error) {
 	logger = logger.With().
 		Str("hostname", sshPasswordAuthConfig.Server).
 		Str("net_type", sshPasswordAuthConfig.NetworkType).
@@ -30,7 +41,7 @@ func newClient(ctx context.Context, sshPasswordAuthConfig SSHPasswordAuthConfig,
 
 	addrs, err := resolveIPAddresses(ctx, sshPasswordAuthConfig, logger)
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"resolve hostname %s to %s IPs: %w",
 			sshPasswordAuthConfig.Server,
 			networkTypeToIPTypeStr(sshPasswordAuthConfig.NetworkType),
@@ -47,12 +58,28 @@ func newClient(ctx context.Context, sshPasswordAuthConfig SSHPasswordAuthConfig,
 	)
 
 	if connectErr != nil {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"failed to create client connection to %s (port %d): %w",
 			sshPasswordAuthConfig.Server,
 			sshPasswordAuthConfig.Port,
 			connectErr,
 		)
+	}
+
+	// ssh.NewClientConn does not honor ssh.ClientConfig.Timeout (which only
+	// applies to ssh.Dial), so enforce the context deadline on the underlying
+	// connection to prevent SSH handshake/auth stalls from hanging.
+	if deadline, ok := ctx.Deadline(); ok {
+		if deadlineErr := conn.SetDeadline(deadline); deadlineErr != nil {
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf(
+				"failed to apply deadline to connection for %s (port %d): %v: %w",
+				sshPasswordAuthConfig.Server,
+				sshPasswordAuthConfig.Port,
+				deadlineErr,
+				ErrNetworkConnectionFailed,
+			)
+		}
 	}
 
 	sshConn, sshNewChan, sshRequestChan, clientConnErr := ssh.NewClientConn(
@@ -62,30 +89,41 @@ func newClient(ctx context.Context, sshPasswordAuthConfig SSHPasswordAuthConfig,
 	)
 
 	if clientConnErr != nil {
+		_ = conn.Close()
+
+		sentinel := ErrAuthenticationFailed
+		msgPrefix := "failed to establish authenticated SSH session"
+		if isTimeoutErr(ctx, clientConnErr) {
+			sentinel = ErrNetworkConnectionFailed
+			msgPrefix = "timed out establishing SSH session"
+		}
+
 		ip, port, splitErr := net.SplitHostPort(conn.RemoteAddr().String())
 		if splitErr == nil {
-			return nil, fmt.Errorf(
-				"failed to establish authenticated SSH session to %s (ip: %s, port: %s): %s: %w",
+			return nil, nil, fmt.Errorf(
+				"%s to %s (ip: %s, port: %s): %s: %w",
+				msgPrefix,
 				sshPasswordAuthConfig.Server,
 				ip,
 				port,
 				clientConnErr,
-				ErrAuthenticationFailed,
+				sentinel,
 			)
 		}
 
-		return nil, fmt.Errorf(
-			"failed to establish authenticated SSH session to %s using IP:Port %s: %s: %w",
+		return nil, nil, fmt.Errorf(
+			"%s to %s using IP:Port %s: %s: %w",
+			msgPrefix,
 			sshPasswordAuthConfig.Server,
 			conn.RemoteAddr().String(),
 			clientConnErr,
-			ErrAuthenticationFailed,
+			sentinel,
 		)
 	}
 
 	client := ssh.NewClient(sshConn, sshNewChan, sshRequestChan)
 
-	return client, nil
+	return client, conn, nil
 }
 
 // LoginWithPasswordAuth attempts to use the given credentials and SSH
@@ -115,6 +153,14 @@ func LoginWithPasswordAuth(
 		)
 	}
 
+	callerDeadline, callerHasDeadline := ctx.Deadline()
+	loginCtx := ctx
+	if sshPasswordAuthConfig.Timeout > 0 {
+		var cancel context.CancelFunc
+		loginCtx, cancel = context.WithTimeout(ctx, sshPasswordAuthConfig.Timeout)
+		defer cancel()
+	}
+
 	sshConfig := &ssh.ClientConfig{
 		User:          sshPasswordAuthConfig.Username,
 		Auth:          []ssh.AuthMethod{ssh.Password(sshPasswordAuthConfig.Password)},
@@ -127,7 +173,7 @@ func LoginWithPasswordAuth(
 	// sshConfig.HostKeyCallback = ssh.FixedHostKey()
 	sshConfig.HostKeyCallback = ssh.InsecureIgnoreHostKey() // nolint:gosec
 
-	client, err := newClient(ctx, sshPasswordAuthConfig, sshConfig, logger)
+	client, conn, err := newClient(loginCtx, sshPasswordAuthConfig, sshConfig, logger)
 	if err != nil {
 		return nil, nil, fmt.Errorf(
 			"failed to login to %s: %w",
@@ -151,6 +197,25 @@ func LoginWithPasswordAuth(
 			err,
 			ErrClientSessionFailed,
 		)
+	}
+
+	// Restore the caller's deadline (or clear it if the caller supplied none)
+	// once the session is established so subsequent operations are not bound by
+	// a shorter login timeout.
+	if sshPasswordAuthConfig.Timeout > 0 {
+		restoreDeadline := time.Time{}
+		if callerHasDeadline {
+			restoreDeadline = callerDeadline
+		}
+		if deadlineErr := conn.SetDeadline(restoreDeadline); deadlineErr != nil {
+			_ = session.Close()
+			_ = client.Close()
+			return nil, nil, fmt.Errorf(
+				"failed to restore connection deadline for %s: %w",
+				sshPasswordAuthConfig.Server,
+				deadlineErr,
+			)
+		}
 	}
 
 	return client, session, nil
